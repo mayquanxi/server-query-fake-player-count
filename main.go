@@ -7,6 +7,7 @@ import (
 	"log"
 	"net"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -15,6 +16,9 @@ var turnUp int
 var verbose bool
 var maxInflight int
 var ratePerSec int
+var proxyGame bool
+var maxSessions int
+var sessionIdle time.Duration
 
 const (
 	A2S_INFO   = 0x54
@@ -46,7 +50,10 @@ func main() {
 	flag.IntVar(&turnUp, "amount", 10, "số người chơi cộng thêm (0-255)")
 	flag.BoolVar(&verbose, "verbose", false, "bật log chi tiết")
 	flag.IntVar(&maxInflight, "max-inflight", 256, "số yêu cầu xử lý đồng thời tối đa")
-	flag.IntVar(&ratePerSec, "rate", 20, "số gói tối đa mỗi giây cho mỗi IP nguồn")
+	flag.IntVar(&ratePerSec, "rate", 20, "số gói truy vấn A2S tối đa mỗi giây cho mỗi IP nguồn")
+	flag.BoolVar(&proxyGame, "proxy-game", false, "chuyển tiếp cả lưu lượng chơi game (theo phiên) tới -address; gói A2S vẫn được xử lý riêng")
+	flag.IntVar(&maxSessions, "max-sessions", 1024, "số phiên game đồng thời tối đa (chỉ dùng với -proxy-game)")
+	flag.DurationVar(&sessionIdle, "session-idle", 60*time.Second, "đóng phiên game nếu im lặng quá thời gian này")
 
 	flag.Parse()
 
@@ -80,34 +87,129 @@ func main() {
 
 	fmt.Println("Proxy server running on", proxyPort)
 
-	buffer := make([]byte, 1024)
+	buffer := make([]byte, maxPacket)
 	for {
 		n, clientAddr, err := conn.ReadFromUDP(buffer)
 		if err != nil {
 			log.Println("Error reading from UDP:", err)
 			continue
 		}
+		packet := buffer[:n]
 
-		// Chỉ nhận gói truy vấn hợp lệ, đủ dài
-		if n < 5 || !bytes.HasPrefix(buffer[:n], singlePacketHeader) {
+		// Gói A2S: xử lý riêng (có giới hạn tốc độ và số yêu cầu đồng thời)
+		if isA2SQuery(packet) {
+			if !allowRate(clientAddr.IP.String()) {
+				continue
+			}
+
+			select {
+			case inflight <- struct{}{}:
+			default:
+				continue // quá tải: bỏ gói
+			}
+
+			request := make([]byte, n)
+			copy(request, packet)
+			go func() {
+				defer func() { <-inflight }()
+				handleRequest(conn, request, clientAddr)
+			}()
 			continue
 		}
-		if !allowRate(clientAddr.IP.String()) {
-			continue
-		}
 
-		select {
-		case inflight <- struct{}{}:
-		default:
-			continue // quá tải: bỏ gói
+		// Mọi gói khác là lưu lượng game: chuyển tiếp nguyên vẹn theo phiên
+		if proxyGame {
+			forwardGamePacket(conn, packet, clientAddr)
 		}
+	}
+}
 
-		request := make([]byte, n)
-		copy(request, buffer[:n])
-		go func() {
-			defer func() { <-inflight }()
-			handleRequest(conn, request, clientAddr)
-		}()
+// isA2SQuery nhận diện chặt gói truy vấn Steam Server Query để không nhầm với gói game.
+func isA2SQuery(p []byte) bool {
+	if len(p) < 5 || !bytes.HasPrefix(p, singlePacketHeader) {
+		return false
+	}
+	switch p[4] {
+	case A2S_INFO:
+		return bytes.HasPrefix(p[5:], []byte("Source Engine Query\x00"))
+	case A2S_PLAYER, 0x56: // PLAYER, RULES: FFFFFFFF + loại + challenge (4 byte)
+		return len(p) == 9
+	}
+	return false
+}
+
+// ---- Phiên game (UDP có trạng thái theo địa chỉ client) ----
+
+type gameSession struct {
+	upstream *net.UDPConn
+	last     atomic.Int64 // UnixNano của gói cuối cùng
+}
+
+var (
+	sessMu   sync.Mutex
+	sessions = map[string]*gameSession{}
+)
+
+func forwardGamePacket(listener *net.UDPConn, packet []byte, clientAddr *net.UDPAddr) {
+	key := clientAddr.String()
+
+	sessMu.Lock()
+	sess := sessions[key]
+	if sess == nil {
+		if len(sessions) >= maxSessions {
+			sessMu.Unlock()
+			return // hết chỗ: bỏ gói
+		}
+		serverAddr, err := net.ResolveUDPAddr("udp", originalServerAddr)
+		if err != nil {
+			sessMu.Unlock()
+			log.Println("Error resolving game address:", err)
+			return
+		}
+		up, err := net.DialUDP("udp", nil, serverAddr)
+		if err != nil {
+			sessMu.Unlock()
+			log.Println("Error dialing game server:", err)
+			return
+		}
+		sess = &gameSession{upstream: up}
+		sess.last.Store(time.Now().UnixNano())
+		sessions[key] = sess
+		go pumpFromGame(listener, key, clientAddr, sess)
+	}
+	sessMu.Unlock()
+
+	sess.last.Store(time.Now().UnixNano())
+	if _, err := sess.upstream.Write(packet); err != nil && verbose {
+		log.Println("Error writing to game server:", err)
+	}
+}
+
+// pumpFromGame đọc gói trả về từ game và gửi lại đúng client; tự đóng phiên khi im lặng quá lâu.
+func pumpFromGame(listener *net.UDPConn, key string, clientAddr *net.UDPAddr, sess *gameSession) {
+	defer func() {
+		if r := recover(); r != nil {
+			log.Println("Recovered from panic in session:", r)
+		}
+		sessMu.Lock()
+		delete(sessions, key)
+		sessMu.Unlock()
+		sess.upstream.Close()
+	}()
+
+	buf := make([]byte, maxPacket)
+	for {
+		sess.upstream.SetReadDeadline(time.Now().Add(sessionIdle))
+		n, err := sess.upstream.Read(buf)
+		if err != nil {
+			idle := time.Since(time.Unix(0, sess.last.Load()))
+			if ne, ok := err.(net.Error); ok && ne.Timeout() && idle < sessionIdle {
+				continue // client vẫn còn hoạt động
+			}
+			return
+		}
+		sess.last.Store(time.Now().UnixNano())
+		listener.WriteToUDP(buf[:n], clientAddr)
 	}
 }
 
